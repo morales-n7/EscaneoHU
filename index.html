@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Buscador UMP Multi-Código</title>
+  <title>Buscador UMP Multi-Código + Foto HD</title>
   <script src="https://unpkg.com/html5-qrcode"></script>
   <style>
     :root {
@@ -115,6 +115,12 @@
       height: 100%;
       pointer-events: none;
     }
+    #photoCanvas {
+      width: 100%;
+      height: auto;
+      display: none;
+      background: #000;
+    }
     #reader {
       width: 100%;
       display: none;
@@ -140,6 +146,51 @@
       background: rgba(34, 197, 94, 0.15);
       color: #86efac;
     }
+
+    .queue-box {
+      display: none;
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 10px;
+      background: #11161f;
+      border: 1px solid var(--accent);
+    }
+    .queue-box.active { display: block; }
+    .queue-title {
+      font-size: 0.88rem;
+      font-weight: 700;
+      color: #86efac;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .queue-item.selected {
+      border-color: var(--warn);
+      background: rgba(245, 158, 11, 0.12);
+    }
+    .queue-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+    .queue-actions { display: flex; gap: 6px; }
+
     .manual-loc {
       display: none;
       margin-top: 10px;
@@ -184,6 +235,7 @@
     }
     .sync-ok { color: var(--accent); }
     .sync-pend { color: var(--warn); }
+    #nativeFileInput { display: none; }
   </style>
 </head>
 <body>
@@ -199,21 +251,30 @@
   <!-- Escáner -->
   <div class="card">
     <div id="statusBanner" class="status-banner mode-ump">
-      Listo. Carga tus UMPs y toca "Iniciar cámara".
+      Listo. Carga tus UMPs y toca "Iniciar cámara" o "Cámara cel".
     </div>
 
     <div class="camera-wrap">
       <video id="nativeVideo" autoplay playsinline muted></video>
       <canvas id="overlay"></canvas>
+      <canvas id="photoCanvas"></canvas>
       <div id="reader"></div>
     </div>
 
     <div class="btn-row">
       <button id="btnStart" class="btn-green">Iniciar cámara</button>
+      <button id="btnPhotoHd" class="btn-blue" disabled>Foto HD</button>
+      <button id="btnNativePhoto" class="btn-warn">Cámara cel</button>
       <button id="btnStop" class="btn-red" disabled>Detener</button>
-      <button id="btnTorch" disabled>Linterna</button>
-      <button id="btnBeep">Probar alerta</button>
     </div>
+
+    <div class="btn-row">
+      <button id="btnTorch" class="btn-sm" disabled>Linterna</button>
+      <button id="btnBeep" class="btn-sm">Probar alerta</button>
+      <button id="btnResumeLive" class="btn-sm btn-blue" style="display:none;">Volver a video</button>
+    </div>
+
+    <input type="file" id="nativeFileInput" accept="image/*" capture="environment" />
 
     <div id="zoomWrap" class="zoom-wrap">
       <span>Zoom</span>
@@ -221,13 +282,25 @@
       <span id="zoomVal">1.0x</span>
     </div>
 
-    <!-- Captura manual de ubicación -->
+    <!-- Cola de UMPs encontradas en una misma foto -->
+    <div id="photoQueueBox" class="queue-box">
+      <div class="queue-title">
+        <span id="photoQueueTitle">Encontradas en esta foto (0)</span>
+        <button id="btnClearQueue" class="btn-sm" style="flex:0 0 auto;">Cerrar cola</button>
+      </div>
+      <div id="photoQueueList" class="queue-list"></div>
+    </div>
+
+    <!-- Captura de ubicación (escaneo o manual) -->
     <div id="manualLocBox" class="manual-loc">
-      <label for="manualLocInput">Si el código de barras de la ubicación está dañado, escríbelo aquí:</label>
+      <label id="locLabel" for="manualLocInput">
+        Ubicación para la UMP seleccionada (escanea su código o escríbela):
+      </label>
       <input type="text" id="manualLocInput" placeholder="Ej. MEZ-A-01-02" autocomplete="off" />
       <div class="btn-row">
-        <button id="btnSaveManualLoc" class="btn-warn">Guardar ubicación manual</button>
-        <button id="btnCancelLoc" class="btn-sm">Cancelar y seguir buscando</button>
+        <button id="btnSaveManualLoc" class="btn-green">Guardar ubicación</button>
+        <button id="btnScanLocLive" class="btn-blue btn-sm">Escanear ubicación</button>
+        <button id="btnCancelLoc" class="btn-sm">Cancelar</button>
       </div>
     </div>
 
@@ -303,9 +376,11 @@
 
     let html5QrCode = null;
     let isScanning = false;
+    let viewingPhoto = false;
     let torchOn = false;
     let scanMode = "ump"; // "ump" | "loc"
     let activeUmp = null;
+    let photoQueue = []; // UMPs encontradas en una misma foto
     let lockScan = false;
     let audioCtx = null;
 
@@ -319,17 +394,28 @@
       statusBanner: document.getElementById("statusBanner"),
       video: document.getElementById("nativeVideo"),
       overlay: document.getElementById("overlay"),
+      photoCanvas: document.getElementById("photoCanvas"),
       reader: document.getElementById("reader"),
       btnStart: document.getElementById("btnStart"),
+      btnPhotoHd: document.getElementById("btnPhotoHd"),
+      btnNativePhoto: document.getElementById("btnNativePhoto"),
       btnStop: document.getElementById("btnStop"),
       btnTorch: document.getElementById("btnTorch"),
       btnBeep: document.getElementById("btnBeep"),
+      btnResumeLive: document.getElementById("btnResumeLive"),
+      nativeFileInput: document.getElementById("nativeFileInput"),
       zoomWrap: document.getElementById("zoomWrap"),
       zoomRange: document.getElementById("zoomRange"),
       zoomVal: document.getElementById("zoomVal"),
+      photoQueueBox: document.getElementById("photoQueueBox"),
+      photoQueueTitle: document.getElementById("photoQueueTitle"),
+      photoQueueList: document.getElementById("photoQueueList"),
+      btnClearQueue: document.getElementById("btnClearQueue"),
       manualLocBox: document.getElementById("manualLocBox"),
+      locLabel: document.getElementById("locLabel"),
       manualLocInput: document.getElementById("manualLocInput"),
       btnSaveManualLoc: document.getElementById("btnSaveManualLoc"),
+      btnScanLocLive: document.getElementById("btnScanLocLive"),
       btnCancelLoc: document.getElementById("btnCancelLoc"),
       lastRead: document.getElementById("lastRead"),
       targetInput: document.getElementById("targetInput"),
@@ -347,6 +433,7 @@
     };
 
     const ctx = el.overlay.getContext("2d");
+    const pCtx = el.photoCanvas.getContext("2d");
 
     async function init() {
       el.targetInput.value = targets.join("\n");
@@ -449,6 +536,12 @@
       }
     }
 
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[m]);
+    }
+
     function renderResults() {
       el.foundCount.textContent = results.length;
       const pendingSync = results.filter(r => !r.synced).length;
@@ -476,11 +569,55 @@
       }).join("");
     }
 
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, m => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      })[m]);
+    function renderPhotoQueue() {
+      if (!photoQueue.length) {
+        el.photoQueueBox.classList.remove("active");
+        el.photoQueueList.innerHTML = "";
+        return;
+      }
+      el.photoQueueBox.classList.add("active");
+      el.photoQueueTitle.textContent = `UMPs en esta foto (${photoQueue.length} por registrar)`;
+      el.photoQueueList.innerHTML = photoQueue.map(code => {
+        const isSel = code === activeUmp;
+        return `
+          <div class="queue-item ${isSel ? "selected" : ""}">
+            <span class="queue-code">${escapeHtml(code)}</span>
+            <div class="queue-actions">
+              <button class="btn-sm ${isSel ? "btn-warn" : "btn-blue"}" onclick="selectQueueUmp('${escapeHtml(code)}')">
+                ${isSel ? "Activa" : "Elegir"}
+              </button>
+              <button class="btn-sm" onclick="removeQueueUmp('${escapeHtml(code)}')">Quitar</button>
+            </div>
+          </div>
+        `;
+      }).join("");
     }
+
+    window.selectQueueUmp = function(code) {
+      activeUmp = code;
+      scanMode = "loc";
+      lockScan = false;
+      el.locLabel.textContent = `Ubicación para ${code} (escríbela o escanea su código):`;
+      el.manualLocBox.classList.add("active");
+      el.manualLocInput.value = "";
+      renderPhotoQueue();
+      setBanner(`Registrando ${code} → Escribe o escanea su UBICACIÓN`, "mode-loc");
+    };
+
+    window.removeQueueUmp = function(code) {
+      photoQueue = photoQueue.filter(c => c !== code);
+      if (activeUmp === code) {
+        if (photoQueue.length) {
+          window.selectQueueUmp(photoQueue[0]);
+        } else {
+          activeUmp = null;
+          scanMode = "ump";
+          el.manualLocBox.classList.remove("active");
+          setBanner("Cola de foto cerrada.", "mode-ump");
+        }
+      }
+      renderPhotoQueue();
+    };
 
     async function sendToSheet(record) {
       if (!sheetUrl) return false;
@@ -505,50 +642,65 @@
       const loc = normalizeCode(locationCode);
       if (!activeUmp || !loc) return;
 
+      const savedUmp = activeUmp;
       const record = {
         id: Date.now() + "-" + Math.random().toString(16).slice(2, 6),
         fechaHora: new Date().toLocaleString("es-MX"),
-        ump: activeUmp,
+        ump: savedUmp,
         ubicacion: loc,
         synced: false
       };
 
       results.unshift(record);
-      targets = targets.filter(t => t !== activeUmp);
+      targets = targets.filter(t => t !== savedUmp);
+      photoQueue = photoQueue.filter(c => c !== savedUmp);
       saveTargets();
       saveResults();
+      renderPhotoQueue();
       playAlert("loc");
 
-      setBanner(`Guardado: ${record.ump} en ${record.ubicacion}`, "found-ok");
-
-      activeUmp = null;
-      scanMode = "ump";
-      el.manualLocBox.classList.remove("active");
       el.manualLocInput.value = "";
 
       if (sheetUrl) {
-        const ok = await sendToSheet(record);
-        if (ok) {
-          record.synced = true;
-          saveResults();
-        }
+        sendToSheet(record).then(ok => {
+          if (ok) {
+            record.synced = true;
+            saveResults();
+          }
+        });
       }
 
-      setTimeout(() => {
-        lockScan = false;
-        if (isScanning && scanMode === "ump") {
-          setBanner(
-            targets.length
-              ? `Buscando UMPs (${targets.length} pendientes)...`
-              : "Lista completada. Carga nuevas UMPs si quieres continuar.",
-            "mode-ump"
-          );
-        }
-      }, 1200);
+      if (photoQueue.length > 0) {
+        // Avanza automáticamente a la siguiente UMP de la foto
+        const nextUmp = photoQueue[0];
+        activeUmp = nextUmp;
+        scanMode = "loc";
+        el.locLabel.textContent = `Ubicación para ${nextUmp} (escríbela o escanea su código):`;
+        el.manualLocBox.classList.add("active");
+        renderPhotoQueue();
+        setBanner(`Guardado ${savedUmp} en ${loc}. Siguiente de la foto: ${nextUmp}`, "found-ok");
+        setTimeout(() => { lockScan = false; }, 1000);
+      } else {
+        activeUmp = null;
+        scanMode = "ump";
+        el.manualLocBox.classList.remove("active");
+        setBanner(`Guardado: ${savedUmp} en ${loc}`, "found-ok");
+        setTimeout(() => {
+          lockScan = false;
+          if (isScanning && !viewingPhoto && scanMode === "ump") {
+            setBanner(
+              targets.length
+                ? `Buscando UMPs (${targets.length} pendientes)...`
+                : "Lista completada. Carga nuevas UMPs si quieres continuar.",
+              "mode-ump"
+            );
+          }
+        }, 1200);
+      }
     }
 
     function handleDetectedCodes(codesList) {
-      if (!codesList.length || lockScan) return;
+      if (!codesList.length || lockScan || viewingPhoto) return;
 
       const normalized = codesList.map(normalizeCode).filter(Boolean);
       el.lastRead.textContent = `En cuadro: ${normalized.length} | Última lectura: ${normalized.slice(0, 3).join(", ")}`;
@@ -560,16 +712,54 @@
           activeUmp = hit;
           scanMode = "loc";
           playAlert("ump");
+          el.locLabel.textContent = `Ubicación para ${hit} (escanea su código o escríbela):`;
           setBanner(`ENCONTRADA: ${hit} → Escanea ahora el código de la UBICACIÓN`, "mode-loc");
           el.manualLocBox.classList.add("active");
           el.manualLocInput.value = "";
           setTimeout(() => { lockScan = false; }, 1200);
         }
       } else if (scanMode === "loc") {
-        const loc = normalized.find(c => c !== activeUmp);
+        const loc = normalized.find(c => c !== activeUmp && !photoQueue.includes(c));
         if (loc) {
           lockScan = true;
           finalizeMatch(loc);
+        }
+      }
+    }
+
+    function drawBoxesOnContext(targetCtx, barcodes, lineScale = 1) {
+      for (const b of barcodes) {
+        const val = normalizeCode(b.rawValue);
+        const isMatch = targets.includes(val);
+        const isLoc = scanMode === "loc" && val !== activeUmp && !photoQueue.includes(val);
+        const color = isMatch ? "#22c55e" : (isLoc ? "#f59e0b" : "rgba(148,163,184,0.9)");
+
+        targetCtx.strokeStyle = color;
+        targetCtx.lineWidth = Math.round((isMatch || isLoc ? 6 : 3) * lineScale);
+
+        if (b.cornerPoints && b.cornerPoints.length >= 4) {
+          targetCtx.beginPath();
+          targetCtx.moveTo(b.cornerPoints[0].x, b.cornerPoints[0].y);
+          for (let i = 1; i < b.cornerPoints.length; i++) {
+            targetCtx.lineTo(b.cornerPoints[i].x, b.cornerPoints[i].y);
+          }
+          targetCtx.closePath();
+          targetCtx.stroke();
+        } else if (b.boundingBox) {
+          const r = b.boundingBox;
+          targetCtx.strokeRect(r.x, r.y, r.width, r.height);
+        }
+
+        if (b.boundingBox && val) {
+          const fontSize = Math.round(24 * lineScale);
+          targetCtx.font = `bold ${fontSize}px ui-monospace, monospace`;
+          const tw = targetCtx.measureText(val).width;
+          const x = b.boundingBox.x;
+          const y = Math.max(fontSize + 6, b.boundingBox.y - 8 * lineScale);
+          targetCtx.fillStyle = "rgba(0,0,0,0.75)";
+          targetCtx.fillRect(x, y - fontSize, tw + 12 * lineScale, fontSize + 8 * lineScale);
+          targetCtx.fillStyle = color;
+          targetCtx.fillText(val, x + 6 * lineScale, y - 2 * lineScale);
         }
       }
     }
@@ -583,44 +773,11 @@
         el.overlay.height = vh;
       }
       ctx.clearRect(0, 0, vw, vh);
-
-      for (const b of barcodes) {
-        const val = normalizeCode(b.rawValue);
-        const isMatch = scanMode === "ump" && targets.includes(val);
-        const isLoc = scanMode === "loc" && val !== activeUmp;
-        const color = isMatch ? "#22c55e" : (isLoc ? "#f59e0b" : "rgba(148,163,184,0.85)");
-
-        ctx.strokeStyle = color;
-        ctx.lineWidth = isMatch || isLoc ? 6 : 3;
-
-        if (b.cornerPoints && b.cornerPoints.length >= 4) {
-          ctx.beginPath();
-          ctx.moveTo(b.cornerPoints[0].x, b.cornerPoints[0].y);
-          for (let i = 1; i < b.cornerPoints.length; i++) {
-            ctx.lineTo(b.cornerPoints[i].x, b.cornerPoints[i].y);
-          }
-          ctx.closePath();
-          ctx.stroke();
-        } else if (b.boundingBox) {
-          const r = b.boundingBox;
-          ctx.strokeRect(r.x, r.y, r.width, r.height);
-        }
-
-        if (b.boundingBox && val) {
-          ctx.font = "bold 24px ui-monospace, monospace";
-          const tw = ctx.measureText(val).width;
-          const x = b.boundingBox.x;
-          const y = Math.max(28, b.boundingBox.y - 8);
-          ctx.fillStyle = "rgba(0,0,0,0.72)";
-          ctx.fillRect(x, y - 24, tw + 12, 30);
-          ctx.fillStyle = color;
-          ctx.fillText(val, x + 6, y - 2);
-        }
-      }
+      drawBoxesOnContext(ctx, barcodes, 1);
     }
 
     async function nativeLoop() {
-      if (!isScanning || !useNative) return;
+      if (!isScanning || !useNative || viewingPhoto) return;
       if (el.video.readyState >= 2 && !detecting) {
         detecting = true;
         try {
@@ -635,6 +792,102 @@
         detecting = false;
       }
       rafId = requestAnimationFrame(nativeLoop);
+    }
+
+    async function processStillImage(imageSource, width, height) {
+      if (!useNative || !detector) {
+        setBanner("Tu navegador no soporta detección múltiple en foto (usa Brave/Chrome en Android).", "mode-loc");
+        return;
+      }
+
+      viewingPhoto = true;
+      el.video.style.display = "none";
+      el.overlay.style.display = "none";
+      el.reader.style.display = "none";
+      el.photoCanvas.style.display = "block";
+      el.btnResumeLive.style.display = isScanning ? "inline-block" : "none";
+
+      el.photoCanvas.width = width;
+      el.photoCanvas.height = height;
+      pCtx.drawImage(imageSource, 0, 0, width, height);
+
+      setBanner("Analizando todos los códigos de la foto...", "mode-ump");
+
+      try {
+        const barcodes = await detector.detect(el.photoCanvas);
+        const scale = Math.max(1, width / 1000);
+        drawBoxesOnContext(pCtx, barcodes, scale);
+
+        const allCodes = [...new Set(barcodes.map(b => normalizeCode(b.rawValue)).filter(Boolean))];
+        const matches = allCodes.filter(c => targets.includes(c));
+
+        el.lastRead.textContent = `En foto: ${allCodes.length} códigos | Coincidencias: ${matches.length}`;
+
+        if (matches.length === 0) {
+          setBanner(`Se leyeron ${allCodes.length} código(s) en la foto, ninguno coincide con tu lista.`, "mode-ump");
+        } else if (matches.length === 1) {
+          photoQueue = matches;
+          playAlert("ump");
+          window.selectQueueUmp(matches[0]);
+        } else {
+          // 2 o más UMPs encontradas en la misma foto
+          photoQueue = matches;
+          playAlert("ump");
+          window.selectQueueUmp(matches[0]);
+          setBanner(`¡${matches.length} UMPs encontradas en la foto! Registra la ubicación de cada una.`, "found-ok");
+        }
+      } catch (err) {
+        console.error(err);
+        setBanner("No se pudieron leer los códigos de esta foto.", "mode-loc");
+      }
+    }
+
+    async function capturePhotoHd() {
+      ensureAudio();
+      if (!isScanning || !useNative || !videoTrack) return;
+
+      try {
+        let bitmap = null;
+        if ("ImageCapture" in window) {
+          try {
+            const ic = new ImageCapture(videoTrack);
+            const blob = await ic.takePhoto();
+            bitmap = await createImageBitmap(blob);
+          } catch {
+            bitmap = null;
+          }
+        }
+
+        if (bitmap) {
+          await processStillImage(bitmap, bitmap.width, bitmap.height);
+          if (bitmap.close) bitmap.close();
+        } else if (el.video.videoWidth > 0) {
+          await processStillImage(el.video, el.video.videoWidth, el.video.videoHeight);
+        }
+      } catch (err) {
+        console.error(err);
+        setBanner("Error al tomar la foto HD.", "mode-loc");
+      }
+    }
+
+    function resumeLiveView() {
+      viewingPhoto = false;
+      el.photoCanvas.style.display = "none";
+      el.btnResumeLive.style.display = "none";
+
+      if (useNative && isScanning) {
+        el.video.style.display = "block";
+        el.overlay.style.display = "block";
+        nativeLoop();
+      } else if (!useNative && isScanning) {
+        el.reader.style.display = "block";
+      }
+
+      if (scanMode === "loc" && activeUmp) {
+        setBanner(`Escanea la ubicación de ${activeUmp}`, "mode-loc");
+      } else {
+        setBanner(`Buscando UMPs (${targets.length} pendientes)...`, "mode-ump");
+      }
     }
 
     function applyTrackCapabilities(track) {
@@ -661,7 +914,14 @@
 
     async function startCamera() {
       ensureAudio();
-      if (isScanning) return;
+      if (isScanning) {
+        if (viewingPhoto) resumeLiveView();
+        return;
+      }
+
+      viewingPhoto = false;
+      el.photoCanvas.style.display = "none";
+      el.btnResumeLive.style.display = "none";
 
       try {
         if (useNative) {
@@ -685,6 +945,7 @@
 
           isScanning = true;
           el.btnStart.disabled = true;
+          el.btnPhotoHd.disabled = false;
           el.btnStop.disabled = false;
           nativeLoop();
         } else {
@@ -723,12 +984,16 @@
           el.btnTorch.disabled = false;
         }
 
-        setBanner(
-          targets.length
-            ? `Buscando UMPs (${targets.length} pendientes)...`
-            : "Cámara activa. Agrega UMPs en la lista para empezar.",
-          "mode-ump"
-        );
+        if (scanMode === "loc" && activeUmp) {
+          setBanner(`Escanea la ubicación de ${activeUmp}`, "mode-loc");
+        } else {
+          setBanner(
+            targets.length
+              ? `Buscando UMPs (${targets.length} pendientes)...`
+              : "Cámara activa. Agrega UMPs en la lista para empezar.",
+            "mode-ump"
+          );
+        }
       } catch (err) {
         setBanner("No se pudo abrir la cámara. Verifica permisos y HTTPS.", "mode-loc");
         console.error(err);
@@ -737,11 +1002,13 @@
 
     async function stopCamera() {
       isScanning = false;
+      viewingPhoto = false;
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
       ctx.clearRect(0, 0, el.overlay.width, el.overlay.height);
+      el.btnResumeLive.style.display = "none";
 
       if (useNative && videoStream) {
         if (torchOn && videoTrack) {
@@ -763,6 +1030,7 @@
       }
 
       el.btnStart.disabled = false;
+      el.btnPhotoHd.disabled = true;
       el.btnStop.disabled = true;
       el.btnTorch.disabled = true;
       el.btnTorch.textContent = "Linterna";
@@ -771,6 +1039,27 @@
     }
 
     el.btnStart.addEventListener("click", startCamera);
+    el.btnPhotoHd.addEventListener("click", capturePhotoHd);
+    el.btnNativePhoto.addEventListener("click", () => {
+      ensureAudio();
+      el.nativeFileInput.click();
+    });
+    el.nativeFileInput.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const bitmap = await createImageBitmap(file);
+        await processStillImage(bitmap, bitmap.width, bitmap.height);
+        if (bitmap.close) bitmap.close();
+      } catch (err) {
+        console.error(err);
+        setBanner("No se pudo abrir la foto seleccionada.", "mode-loc");
+      } finally {
+        el.nativeFileInput.value = "";
+      }
+    });
+
+    el.btnResumeLive.addEventListener("click", resumeLiveView);
     el.btnStop.addEventListener("click", stopCamera);
     el.btnBeep.addEventListener("click", () => playAlert("ump"));
 
@@ -797,7 +1086,7 @@
       targets = [...new Set(list)];
       el.targetInput.value = targets.join("\n");
       saveTargets();
-      if (isScanning && scanMode === "ump") {
+      if (isScanning && !viewingPhoto && scanMode === "ump") {
         setBanner(`Lista actualizada: ${targets.length} pendientes.`, "mode-ump");
       }
     });
@@ -808,13 +1097,37 @@
       saveTargets();
     });
 
+    el.btnClearQueue.addEventListener("click", () => {
+      photoQueue = [];
+      activeUmp = null;
+      scanMode = "ump";
+      el.manualLocBox.classList.remove("active");
+      renderPhotoQueue();
+      if (isScanning) resumeLiveView();
+      else setBanner("Cola cerrada.", "mode-ump");
+    });
+
     el.btnSaveManualLoc.addEventListener("click", () => {
       const val = el.manualLocInput.value.trim();
       if (!val) return;
       finalizeMatch(val);
     });
 
+    el.btnScanLocLive.addEventListener("click", async () => {
+      if (!activeUmp) return;
+      scanMode = "loc";
+      if (!isScanning) {
+        await startCamera();
+      } else {
+        resumeLiveView();
+      }
+    });
+
     el.btnCancelLoc.addEventListener("click", () => {
+      if (photoQueue.length) {
+        window.removeQueueUmp(activeUmp);
+        return;
+      }
       activeUmp = null;
       scanMode = "ump";
       lockScan = false;
