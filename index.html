@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Buscador UMP + Ubicación</title>
+  <title>Buscador UMP Multi-Código</title>
   <script src="https://unpkg.com/html5-qrcode"></script>
   <style>
     :root {
@@ -32,15 +32,19 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
+    .badges { display: flex; gap: 6px; align-items: center; }
     .badge {
-      font-size: 0.75rem;
+      font-size: 0.72rem;
       padding: 3px 8px;
       border-radius: 999px;
       background: var(--card);
       border: 1px solid var(--border);
       color: var(--muted);
+      white-space: nowrap;
     }
+    .badge.native { border-color: var(--accent); color: #86efac; }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
@@ -91,13 +95,31 @@
     .btn-red { background: var(--danger); }
     .btn-sm { padding: 7px 10px; font-size: 0.8rem; }
 
-    #reader {
+    .camera-wrap {
+      position: relative;
       width: 100%;
       border-radius: 10px;
       overflow: hidden;
       background: #000;
-      min-height: 220px;
+      min-height: 240px;
     }
+    #nativeVideo {
+      width: 100%;
+      display: block;
+      object-fit: cover;
+    }
+    #overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #reader {
+      width: 100%;
+      display: none;
+    }
+
     .status-banner {
       padding: 10px 12px;
       border-radius: 8px;
@@ -107,10 +129,7 @@
       border: 1px solid var(--border);
       background: #11161f;
     }
-    .status-banner.mode-ump {
-      border-color: var(--blue);
-      color: #93c5fd;
-    }
+    .status-banner.mode-ump { border-color: var(--blue); color: #93c5fd; }
     .status-banner.mode-loc {
       border-color: var(--warn);
       background: rgba(245, 158, 11, 0.15);
@@ -171,16 +190,23 @@
 
   <h1>
     <span>Buscador UMP</span>
-    <span class="badge" id="pendingBadge">0 pendientes</span>
+    <span class="badges">
+      <span class="badge" id="engineBadge">Motor: ...</span>
+      <span class="badge" id="pendingBadge">0 pendientes</span>
+    </span>
   </h1>
 
-  <!-- Paso 1: Escáner -->
+  <!-- Escáner -->
   <div class="card">
     <div id="statusBanner" class="status-banner mode-ump">
       Listo. Carga tus UMPs y toca "Iniciar cámara".
     </div>
 
-    <div id="reader"></div>
+    <div class="camera-wrap">
+      <video id="nativeVideo" autoplay playsinline muted></video>
+      <canvas id="overlay"></canvas>
+      <div id="reader"></div>
+    </div>
 
     <div class="btn-row">
       <button id="btnStart" class="btn-green">Iniciar cámara</button>
@@ -195,7 +221,7 @@
       <span id="zoomVal">1.0x</span>
     </div>
 
-    <!-- Captura manual de ubicación (solo visible al encontrar UMP) -->
+    <!-- Captura manual de ubicación -->
     <div id="manualLocBox" class="manual-loc">
       <label for="manualLocInput">Si el código de barras de la ubicación está dañado, escríbelo aquí:</label>
       <input type="text" id="manualLocInput" placeholder="Ej. MEZ-A-01-02" autocomplete="off" />
@@ -205,7 +231,7 @@
       </div>
     </div>
 
-    <div class="hint" id="lastRead">Última lectura: —</div>
+    <div class="hint" id="lastRead">En cuadro: 0 códigos | Última lectura: —</div>
   </div>
 
   <!-- Lista de UMPs objetivo -->
@@ -268,6 +294,13 @@
     const LS_RESULTS = "hu_results_v2";
     const LS_SHEET_URL = "hu_sheet_url_v2";
 
+    let useNative = false;
+    let detector = null;
+    let videoStream = null;
+    let videoTrack = null;
+    let rafId = null;
+    let detecting = false;
+
     let html5QrCode = null;
     let isScanning = false;
     let torchOn = false;
@@ -281,8 +314,12 @@
     let sheetUrl = localStorage.getItem(LS_SHEET_URL) || "";
 
     const el = {
+      engineBadge: document.getElementById("engineBadge"),
       pendingBadge: document.getElementById("pendingBadge"),
       statusBanner: document.getElementById("statusBanner"),
+      video: document.getElementById("nativeVideo"),
+      overlay: document.getElementById("overlay"),
+      reader: document.getElementById("reader"),
       btnStart: document.getElementById("btnStart"),
       btnStop: document.getElementById("btnStop"),
       btnTorch: document.getElementById("btnTorch"),
@@ -309,12 +346,31 @@
       sheetStatus: document.getElementById("sheetStatus")
     };
 
-    function init() {
+    const ctx = el.overlay.getContext("2d");
+
+    async function init() {
       el.targetInput.value = targets.join("\n");
       el.sheetUrlInput.value = sheetUrl;
       updateSheetStatus();
       renderTargetsBadge();
       renderResults();
+
+      if ("BarcodeDetector" in window) {
+        try {
+          const wanted = ["code_128", "code_39", "code_93", "ean_13", "ean_8", "upc_a", "itf", "qr_code"];
+          const avail = await BarcodeDetector.getSupportedFormats();
+          const formats = wanted.filter(f => avail.includes(f));
+          detector = new BarcodeDetector({ formats: formats.length ? formats : undefined });
+          useNative = true;
+          el.engineBadge.textContent = "Multi-código Nativo";
+          el.engineBadge.classList.add("native");
+        } catch {
+          useNative = false;
+        }
+      }
+      if (!useNative) {
+        el.engineBadge.textContent = "Respaldo ZXing";
+      }
     }
 
     function normalizeCode(raw) {
@@ -465,7 +521,6 @@
 
       setBanner(`Guardado: ${record.ump} en ${record.ubicacion}`, "found-ok");
 
-      const finishedUmp = activeUmp;
       activeUmp = null;
       scanMode = "ump";
       el.manualLocBox.classList.remove("active");
@@ -492,67 +547,181 @@
       }, 1200);
     }
 
-    function onScanSuccess(decodedText) {
-      const code = normalizeCode(decodedText);
-      if (!code || lockScan) return;
+    function handleDetectedCodes(codesList) {
+      if (!codesList.length || lockScan) return;
 
-      el.lastRead.textContent = `Última lectura: ${code}`;
+      const normalized = codesList.map(normalizeCode).filter(Boolean);
+      el.lastRead.textContent = `En cuadro: ${normalized.length} | Última lectura: ${normalized.slice(0, 3).join(", ")}`;
 
       if (scanMode === "ump") {
-        if (targets.includes(code)) {
+        const hit = normalized.find(c => targets.includes(c));
+        if (hit) {
           lockScan = true;
-          activeUmp = code;
+          activeUmp = hit;
           scanMode = "loc";
           playAlert("ump");
-          setBanner(`ENCONTRADA: ${code} → Escanea ahora el código de la UBICACIÓN`, "mode-loc");
+          setBanner(`ENCONTRADA: ${hit} → Escanea ahora el código de la UBICACIÓN`, "mode-loc");
           el.manualLocBox.classList.add("active");
           el.manualLocInput.value = "";
           setTimeout(() => { lockScan = false; }, 1200);
         }
       } else if (scanMode === "loc") {
-        if (code === activeUmp) return; // Evita volver a leer la misma UMP
-        lockScan = true;
-        finalizeMatch(code);
+        const loc = normalized.find(c => c !== activeUmp);
+        if (loc) {
+          lockScan = true;
+          finalizeMatch(loc);
+        }
+      }
+    }
+
+    function drawOverlay(barcodes) {
+      const vw = el.video.videoWidth;
+      const vh = el.video.videoHeight;
+      if (!vw || !vh) return;
+      if (el.overlay.width !== vw || el.overlay.height !== vh) {
+        el.overlay.width = vw;
+        el.overlay.height = vh;
+      }
+      ctx.clearRect(0, 0, vw, vh);
+
+      for (const b of barcodes) {
+        const val = normalizeCode(b.rawValue);
+        const isMatch = scanMode === "ump" && targets.includes(val);
+        const isLoc = scanMode === "loc" && val !== activeUmp;
+        const color = isMatch ? "#22c55e" : (isLoc ? "#f59e0b" : "rgba(148,163,184,0.85)");
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isMatch || isLoc ? 6 : 3;
+
+        if (b.cornerPoints && b.cornerPoints.length >= 4) {
+          ctx.beginPath();
+          ctx.moveTo(b.cornerPoints[0].x, b.cornerPoints[0].y);
+          for (let i = 1; i < b.cornerPoints.length; i++) {
+            ctx.lineTo(b.cornerPoints[i].x, b.cornerPoints[i].y);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        } else if (b.boundingBox) {
+          const r = b.boundingBox;
+          ctx.strokeRect(r.x, r.y, r.width, r.height);
+        }
+
+        if (b.boundingBox && val) {
+          ctx.font = "bold 24px ui-monospace, monospace";
+          const tw = ctx.measureText(val).width;
+          const x = b.boundingBox.x;
+          const y = Math.max(28, b.boundingBox.y - 8);
+          ctx.fillStyle = "rgba(0,0,0,0.72)";
+          ctx.fillRect(x, y - 24, tw + 12, 30);
+          ctx.fillStyle = color;
+          ctx.fillText(val, x + 6, y - 2);
+        }
+      }
+    }
+
+    async function nativeLoop() {
+      if (!isScanning || !useNative) return;
+      if (el.video.readyState >= 2 && !detecting) {
+        detecting = true;
+        try {
+          const barcodes = await detector.detect(el.video);
+          drawOverlay(barcodes);
+          if (barcodes.length) {
+            handleDetectedCodes(barcodes.map(b => b.rawValue));
+          } else {
+            el.lastRead.textContent = "En cuadro: 0 códigos | Escaneando...";
+          }
+        } catch {}
+        detecting = false;
+      }
+      rafId = requestAnimationFrame(nativeLoop);
+    }
+
+    function applyTrackCapabilities(track) {
+      if (!track || typeof track.getCapabilities !== "function") return;
+      const caps = track.getCapabilities();
+      el.btnTorch.disabled = !caps.torch;
+
+      if (caps.zoom) {
+        el.zoomRange.min = caps.zoom.min;
+        el.zoomRange.max = Math.min(caps.zoom.max, 4);
+        el.zoomRange.step = caps.zoom.step || 0.1;
+        el.zoomRange.value = Math.max(caps.zoom.min, Math.min(1, caps.zoom.max));
+        el.zoomVal.textContent = Number(el.zoomRange.value).toFixed(1) + "x";
+        el.zoomWrap.classList.add("active");
+        el.zoomRange.oninput = async () => {
+          const v = Number(el.zoomRange.value);
+          el.zoomVal.textContent = v.toFixed(1) + "x";
+          try {
+            await track.applyConstraints({ advanced: [{ zoom: v }] });
+          } catch {}
+        };
       }
     }
 
     async function startCamera() {
       ensureAudio();
       if (isScanning) return;
-      if (!html5QrCode) {
-        html5QrCode = new Html5Qrcode("reader");
-      }
 
       try {
-        await html5QrCode.start(
-          { facingMode: "environment" },
-          {
-            fps: 12,
-            qrbox: (viewW, viewH) => {
-              const w = Math.floor(Math.min(viewW * 0.88, 360));
-              const h = Math.floor(Math.min(viewH * 0.42, 160));
-              return { width: w, height: h };
-            },
-            formatsToSupport: [
-              Html5QrcodeSupportedFormats.CODE_128,
-              Html5QrcodeSupportedFormats.CODE_39,
-              Html5QrcodeSupportedFormats.CODE_93,
-              Html5QrcodeSupportedFormats.EAN_13,
-              Html5QrcodeSupportedFormats.EAN_8,
-              Html5QrcodeSupportedFormats.UPC_A,
-              Html5QrcodeSupportedFormats.ITF,
-              Html5QrcodeSupportedFormats.QR_CODE
-            ]
-          },
-          onScanSuccess,
-          () => {}
-        );
+        if (useNative) {
+          el.reader.style.display = "none";
+          el.video.style.display = "block";
+          el.overlay.style.display = "block";
 
-        isScanning = true;
-        el.btnStart.disabled = true;
-        el.btnStop.disabled = false;
-        el.btnTorch.disabled = false;
-        setupCameraCapabilities();
+          videoStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 }
+            },
+            audio: false
+          });
+          el.video.srcObject = videoStream;
+          await el.video.play();
+
+          videoTrack = videoStream.getVideoTracks()[0];
+          applyTrackCapabilities(videoTrack);
+
+          isScanning = true;
+          el.btnStart.disabled = true;
+          el.btnStop.disabled = false;
+          nativeLoop();
+        } else {
+          el.video.style.display = "none";
+          el.overlay.style.display = "none";
+          el.reader.style.display = "block";
+
+          if (!html5QrCode) html5QrCode = new Html5Qrcode("reader");
+          await html5QrCode.start(
+            { facingMode: "environment" },
+            {
+              fps: 12,
+              videoConstraints: {
+                facingMode: "environment",
+                width: { ideal: 1920 },
+                height: { ideal: 1080 }
+              },
+              formatsToSupport: [
+                Html5QrcodeSupportedFormats.CODE_128,
+                Html5QrcodeSupportedFormats.CODE_39,
+                Html5QrcodeSupportedFormats.CODE_93,
+                Html5QrcodeSupportedFormats.EAN_13,
+                Html5QrcodeSupportedFormats.EAN_8,
+                Html5QrcodeSupportedFormats.UPC_A,
+                Html5QrcodeSupportedFormats.ITF,
+                Html5QrcodeSupportedFormats.QR_CODE
+              ]
+            },
+            (decodedText) => handleDetectedCodes([decodedText]),
+            () => {}
+          );
+
+          isScanning = true;
+          el.btnStart.disabled = true;
+          el.btnStop.disabled = false;
+          el.btnTorch.disabled = false;
+        }
 
         setBanner(
           targets.length
@@ -561,41 +730,38 @@
           "mode-ump"
         );
       } catch (err) {
-        setBanner("No se pudo abrir la cámara. Verifica permisos y usa HTTPS.", "mode-loc");
+        setBanner("No se pudo abrir la cámara. Verifica permisos y HTTPS.", "mode-loc");
         console.error(err);
       }
     }
 
-    function setupCameraCapabilities() {
-      try {
-        const caps = html5QrCode.getRunningTrackCameraCapabilities();
-        if (caps && caps.zoomFeature && caps.zoomFeature().isSupported()) {
-          const z = caps.zoomFeature();
-          el.zoomRange.min = z.min();
-          el.zoomRange.max = Math.min(z.max(), 4);
-          el.zoomRange.step = z.step() || 0.1;
-          el.zoomRange.value = z.value();
-          el.zoomVal.textContent = Number(z.value()).toFixed(1) + "x";
-          el.zoomWrap.classList.add("active");
-          el.zoomRange.oninput = async () => {
-            const v = Number(el.zoomRange.value);
-            el.zoomVal.textContent = v.toFixed(1) + "x";
-            await z.apply(v);
-          };
-        }
-      } catch {}
-    }
-
     async function stopCamera() {
-      if (!html5QrCode || !isScanning) return;
-      try {
-        if (torchOn) {
-          await html5QrCode.applyVideoConstraints({ advanced: [{ torch: false }] });
+      isScanning = false;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      ctx.clearRect(0, 0, el.overlay.width, el.overlay.height);
+
+      if (useNative && videoStream) {
+        if (torchOn && videoTrack) {
+          try { await videoTrack.applyConstraints({ advanced: [{ torch: false }] }); } catch {}
           torchOn = false;
         }
-        await html5QrCode.stop();
-      } catch {}
-      isScanning = false;
+        videoStream.getTracks().forEach(t => t.stop());
+        videoStream = null;
+        videoTrack = null;
+        el.video.srcObject = null;
+      } else if (html5QrCode) {
+        try {
+          if (torchOn) {
+            await html5QrCode.applyVideoConstraints({ advanced: [{ torch: false }] });
+            torchOn = false;
+          }
+          await html5QrCode.stop();
+        } catch {}
+      }
+
       el.btnStart.disabled = false;
       el.btnStop.disabled = true;
       el.btnTorch.disabled = true;
@@ -609,10 +775,13 @@
     el.btnBeep.addEventListener("click", () => playAlert("ump"));
 
     el.btnTorch.addEventListener("click", async () => {
-      if (!html5QrCode || !isScanning) return;
       try {
         torchOn = !torchOn;
-        await html5QrCode.applyVideoConstraints({ advanced: [{ torch: torchOn }] });
+        if (useNative && videoTrack) {
+          await videoTrack.applyConstraints({ advanced: [{ torch: torchOn }] });
+        } else if (html5QrCode) {
+          await html5QrCode.applyVideoConstraints({ advanced: [{ torch: torchOn }] });
+        }
         el.btnTorch.textContent = torchOn ? "Apagar luz" : "Linterna";
       } catch {
         torchOn = false;
@@ -621,8 +790,7 @@
     });
 
     el.btnSaveTargets.addEventListener("click", () => {
-      const raw = el.targetInput.value;
-      const list = raw
+      const list = el.targetInput.value
         .split(/[\n,;]+/)
         .map(normalizeCode)
         .filter(Boolean);
